@@ -74,6 +74,8 @@ pub(crate) struct SymphoniaDecoder<'a> {
     selected_track_id: u32,
     samples_in_current_frame: usize,
     silence_samples_remaining: usize,
+    /// Set when a seek landed past the last packet the demuxer can reach, so the source ends.
+    past_end: bool,
 }
 
 impl<'a> SymphoniaDecoder<'a> {
@@ -209,6 +211,7 @@ impl<'a> SymphoniaDecoder<'a> {
             selected_track_id: track_id,
             samples_in_current_frame: 0,
             silence_samples_remaining: 0,
+            past_end: false,
         }))
     }
 
@@ -277,6 +280,9 @@ impl<'a> Source for SymphoniaDecoder<'a> {
             }
         }
 
+        // Remember the current channel, so we can restore it after seeking.
+        let active_channel = self.current_span_offset % self.channels().get() as usize;
+
         let tb = track.time_base.expect("time base checked above");
 
         let num = tb.numer.get() as u64;
@@ -320,8 +326,23 @@ impl<'a> Source for SymphoniaDecoder<'a> {
                     SeekError::RandomAccessNotSupported,
                 ));
             }
+            // Seeking is saturating, and some demuxers (Ogg) cannot reach a position within the
+            // last packet. Such a seek ends the source, as a seek to the very end would.
+            Err(Error::SeekError(symphonia::core::errors::SeekErrorKind::OutOfRange))
+                if !target.is_zero() =>
+            {
+                self.decoder.reset();
+                self.buffer.clear();
+                self.current_span_offset = 0;
+                self.silence_samples_remaining = 0;
+                self.samples_in_current_frame = 0;
+                self.past_end = true;
+                return Ok(());
+            }
             other => other.map_err(Arc::new).map_err(SeekError::Demuxer),
         }?;
+
+        self.past_end = false;
 
         // Reset decoder state and mark buffer offset invalid
         self.decoder.reset();
@@ -334,7 +355,6 @@ impl<'a> Source for SymphoniaDecoder<'a> {
 
         // After seeking, we are at the beginning of an inter-sample frame, i.e. the first
         // channel. We need to advance the iterator to the right channel.
-        let active_channel = self.current_span_offset % self.channels().get() as usize;
         for _ in 0..active_channel {
             self.next();
         }
@@ -409,6 +429,9 @@ impl<'a> Iterator for SymphoniaDecoder<'a> {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.past_end {
+            return None;
+        }
         loop {
             // If padding to complete a frame, return silence
             if self.silence_samples_remaining > 0 {

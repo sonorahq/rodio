@@ -36,7 +36,8 @@ use rstest_reuse::{self, *};
 )]
 #[cfg_attr(
     feature = "symphonia-mp3",
-    case("mp3", Duration::from_secs_f64(10.187755102), "symphonia mp3")
+    // Symphonia 0.6 trims the encoder delay and padding the LAME header declares.
+    case("mp3", Duration::from_secs_f64(10.152380952), "symphonia mp3")
 )]
 #[cfg_attr(
     feature = "symphonia-isomp4",
