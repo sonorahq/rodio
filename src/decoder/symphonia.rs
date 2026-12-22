@@ -102,6 +102,11 @@ impl<'a> SymphoniaDecoder<'a> {
     }
 
     #[inline]
+    pub(crate) fn codec_params(&self) -> &AudioCodecParameters {
+        self.decoder.codec_params()
+    }
+
+    #[inline]
     pub(crate) fn into_inner(self) -> MediaSourceStream<'a> {
         self.format.into_inner()
     }

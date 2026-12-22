@@ -561,6 +561,20 @@ impl<'a, R: Read + Seek + Send + Sync + 'static> Decoder<'a, R> {
     }
 }
 
+#[cfg(feature = "symphonia")]
+impl<R: Read + Seek> Decoder<'_, R> {
+    /// Returns the parameters Symphonia decodes the stream with, such as its codec and bit depth.
+    ///
+    /// Returns `None` when another library decodes the stream.
+    pub fn codec_params(&self) -> Option<&::symphonia::core::codecs::audio::AudioCodecParameters> {
+        match &self.0 {
+            DecoderImpl::Symphonia(source, PhantomData) => Some(source.codec_params()),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+}
+
 impl<'a, R> Iterator for Decoder<'a, R>
 where
     R: Read + Seek,
