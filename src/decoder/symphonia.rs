@@ -421,9 +421,12 @@ impl<'a> SymphoniaDecoder<'a> {
         let mut samples_to_skip = req_samples.saturating_sub(act_samples);
         samples_to_skip -= samples_to_skip % ch as usize;
 
-        // Skip the computed number of samples via `next()`
+        // Skip the computed number of samples via `next()`, up to the end: a file can claim any
+        // position, and counting to one it does not have would take minutes
         for _ in 0..samples_to_skip {
-            self.next();
+            if self.next().is_none() {
+                break;
+            }
         }
 
         Ok(())
