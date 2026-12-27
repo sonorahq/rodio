@@ -63,6 +63,13 @@ fn samples_from_time_f64(
     (secs * sample_rate as f64 * channels as f64).ceil() as usize
 }
 
+/// Whether samples of this format can be played at all. An empty or broken file decodes to one without
+/// channels or a sample rate.
+fn is_playable(spec: &AudioSpec) -> bool {
+    let channels = spec.channels().count();
+    spec.rate() > 0 && channels > 0 && channels <= usize::from(u16::MAX)
+}
+
 pub(crate) struct SymphoniaDecoder<'a> {
     decoder: Box<dyn AudioDecoder>,
     current_span_offset: usize,
@@ -203,6 +210,11 @@ impl<'a> SymphoniaDecoder<'a> {
                 },
             }
         };
+        if !is_playable(decoded.spec()) {
+            return Err(Error::Unsupported(
+                "the audio has no channels or no sample rate",
+            ));
+        }
         let spec = decoded.spec().to_owned();
         let buffer = SymphoniaDecoder::get_buffer(decoded);
         Ok(Some(SymphoniaDecoder {
@@ -508,6 +520,8 @@ impl<'a> Iterator for SymphoniaDecoder<'a> {
                 };
 
                 match decoded {
+                    // a packet in a format that cannot be played is passed over
+                    Some(decoded) if !is_playable(decoded.spec()) => continue,
                     Some(decoded) => {
                         decoded.spec().clone_into(&mut self.spec);
                         self.buffer = SymphoniaDecoder::get_buffer(decoded);
