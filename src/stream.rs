@@ -29,6 +29,9 @@ use std::fmt;
 use std::io::{Read, Seek};
 use std::marker::Sync;
 use std::num::NonZero;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// `cpal::Stream` container. Use `mixer()` method to control output.
 ///
@@ -57,6 +60,8 @@ pub struct MixerDeviceSink {
     config: DeviceSinkConfig,
     mixer: Mixer,
     log_on_drop: bool,
+    /// Nanoseconds between the last callback and when its first sample is heard.
+    latency: Arc<AtomicU64>,
     _stream: cpal::Stream,
 }
 
@@ -86,6 +91,12 @@ impl MixerDeviceSink {
     /// calls on it.
     pub fn cpal_stream(&self) -> &cpal::Stream {
         &self._stream
+    }
+
+    /// How long after a sample is pulled from the mixer it is heard, as the host last reported it.
+    /// Zero until the first callback, or when the host reports nothing.
+    pub fn latency(&self) -> Duration {
+        Duration::from_nanos(self.latency.load(Ordering::Relaxed))
     }
 
     /// Access the sink's config.
@@ -512,9 +523,12 @@ impl MixerDeviceSink {
     {
         Self::validate_config(config);
         let (controller, source) = mixer(config.channel_count, config.sample_rate);
-        Self::init_stream(device, config, source, error_callback).and_then(|stream| {
+        let latency = Arc::new(AtomicU64::new(0));
+        let reported = latency.clone();
+        Self::init_stream(device, config, source, reported, error_callback).and_then(|stream| {
             stream.play().map_err(DeviceSinkError::PlayError)?;
             Ok(Self {
+                latency,
                 _stream: stream,
                 mixer: controller,
                 config: *config,
@@ -527,6 +541,7 @@ impl MixerDeviceSink {
         device: &cpal::Device,
         config: &DeviceSinkConfig,
         mut samples: S,
+        latency: Arc<AtomicU64>,
         error_callback: E,
     ) -> Result<cpal::Stream, DeviceSinkError>
     where
@@ -541,7 +556,13 @@ impl MixerDeviceSink {
                     $(
                         cpal::SampleFormat::$sample_format => device.build_output_stream::<$generic, _, _>(
                             cpal_config,
-                            move |data, _| {
+                            move |data, info| {
+                                let at = info.timestamp();
+                                let ahead = at.playback.duration_since(at.callback);
+                                latency.store(
+                                    u64::try_from(ahead.as_nanos()).unwrap_or(u64::MAX),
+                                    Ordering::Relaxed,
+                                );
                                 data.iter_mut().for_each(|d| {
                                     *d = samples
                                         .next()
