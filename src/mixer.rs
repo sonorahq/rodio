@@ -3,6 +3,7 @@
 use crate::common::{ChannelCount, SampleRate};
 use crate::source::{SeekError, Source, UniformSourceIterator};
 use crate::Sample;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ pub fn mixer(channels: ChannelCount, sample_rate: SampleRate) -> (Mixer, MixerSo
 
     let input = Mixer(Arc::new(Inner {
         pending_tx: tx,
+        pending: AtomicBool::new(false),
         channels,
         sample_rate,
     }));
@@ -38,7 +40,6 @@ pub fn mixer(channels: ChannelCount, sample_rate: SampleRate) -> (Mixer, MixerSo
         current_sources: Vec::new(),
         input: input.clone(),
         current_channel: 0,
-        still_pending: Vec::new(),
         pending_rx: rx,
     };
 
@@ -51,6 +52,9 @@ pub struct Mixer(Arc<Inner>);
 
 struct Inner {
     pending_tx: Sender<Box<dyn Source + Send>>,
+    // Whether a source was sent since the output last looked. Reading it costs next to nothing,
+    // which looking into the channel does not.
+    pending: AtomicBool,
     channels: ChannelCount,
     sample_rate: SampleRate,
 }
@@ -66,6 +70,7 @@ impl Mixer {
             UniformSourceIterator::new(source, self.0.channels, self.0.sample_rate);
         // Ignore send errors (channel dropped means MixerSource was dropped)
         let _ = self.0.pending_tx.send(Box::new(uniform_source));
+        self.0.pending.store(true, Ordering::Release);
     }
 }
 
@@ -79,9 +84,6 @@ pub struct MixerSource {
 
     // Current channel position within the frame.
     current_channel: u16,
-
-    // A temporary vec used in start_pending_sources.
-    still_pending: Vec<Box<dyn Source + Send>>,
 
     // Receiver for pending sources from the channel.
     pending_rx: Receiver<Box<dyn Source + Send>>,
@@ -121,7 +123,9 @@ impl Iterator for MixerSource {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.start_pending_sources();
+        if self.current_channel == 0 && self.input.0.pending.load(Ordering::Relaxed) {
+            self.start_pending_sources();
+        }
 
         let sum = self.sum_current_sources();
 
@@ -172,17 +176,14 @@ impl Iterator for MixerSource {
 
 impl MixerSource {
     // Samples from the `next()` function are interlaced for each of the channels.
-    // New sources are held in `still_pending` until a frame boundary so their
-    // samples stay in-step with the channel layout. Otherwise the sound will
-    // play on the wrong channels, e.g. left / right will be reversed.
+    // New sources are only started at a frame boundary so their samples stay
+    // in-step with the channel layout. Otherwise the sound will play on the
+    // wrong channels, e.g. left / right will be reversed.
+    #[cold]
     fn start_pending_sources(&mut self) {
-        while let Ok(source) = self.pending_rx.try_recv() {
-            self.still_pending.push(source);
-        }
-
-        if self.current_channel == 0 {
-            self.current_sources.append(&mut self.still_pending);
-        }
+        // Taken before the channel is emptied, so a source sent meanwhile raises it again.
+        self.input.0.pending.swap(false, Ordering::Acquire);
+        self.current_sources.extend(self.pending_rx.try_iter());
     }
 
     fn sum_current_sources(&mut self) -> Sample {
